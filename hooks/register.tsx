@@ -15,14 +15,20 @@ const DRIFT = 'files changed on disk since the run'
 const UNSEEN = 'the repo could not be fingerprinted'
 const AMBIGUOUS = 'a later run of it had an outcome that could not be attributed'
 
+const UNTRACKED_FILES = 5_000
+const UNTRACKED_BYTES = 256 * 1024 * 1024
+
 // The working tree as git sees it: every tracked or untracked, non-ignored file
 // that exists, by path and content id. HEAD and the index are left out, so
 // committing the tested tree leaves it unchanged. Filters never run (--no-filters).
 // A submodule counts by its HEAD plus its own dirty work tree (tracked changes
 // and untracked files by content), so an edit inside it makes proofs stale.
+// Untracked files over the budget (build output nobody ignored) would take minutes to
+// read, so they count by size, times and inode instead. Any write to one still shows.
 const FINGERPRINT = `set -eo pipefail
-files=$(mktemp); out=$(mktemp)
-trap 'rm -f "$files" "$out"' EXIT
+files=$(mktemp); out=$(mktemp); new=$(mktemp); stats=$(mktemp)
+trap 'rm -f "$files" "$out" "$new" "$stats"' EXIT
+if stat -c %s / >/dev/null 2>&1; then id() { xargs -0 stat -c '%s %i %y %z %n' --; }; else id() { xargs -0 stat -f '%z %i %Fm %Fc %N' --; }; fi
 sub_state() {
   { git -C "$1" diff HEAD --no-ext-diff --no-textconv --binary -- 2>/dev/null || echo unreadable
     git -C "$1" -c core.quotePath=false ls-files -z -o --exclude-standard 2>/dev/null | while IFS= read -r -d '' u; do
@@ -30,14 +36,26 @@ sub_state() {
     done
   } | git hash-object --stdin
 }
-git -c core.quotePath=false ls-files -z -co --exclude-standard --deduplicate | while IFS= read -r -d '' f; do
-  if [ -L "$f" ]; then printf 'link %s -> %s\\n' "$f" "$(readlink -- "$f")" >> "$out"
-  elif [ -d "$f" ]; then printf 'sub %s %s %s\\n' "$f" "$(git -C "$f" rev-parse HEAD 2>/dev/null || echo none)" "$(sub_state "$f")" >> "$out"
+add() {
+  if [ -L "$f" ]; then printf 'link %s -> %s\\n' "$f" "$(readlink -- "$f")"
+  elif [ -d "$f" ]; then printf 'sub %s %s %s\\n' "$f" "$(git -C "$f" rev-parse HEAD 2>/dev/null || echo none)" "$(sub_state "$f")"
   elif [ -f "$f" ]; then
-    case "$f" in *$'\\n'*) printf 'odd %s %s\\n' "$f" "$(git hash-object --no-filters -- "$f")" >> "$out" ;; *) printf '%s\\n' "$f" >> "$files" ;; esac
-    if [ -x "$f" ]; then printf 'exec %s\\n' "$f" >> "$out"; fi
+    case "$f" in *$'\\n'*) printf 'odd %s %s\\n' "$f" "$(git hash-object --no-filters -- "$f")" ;; *) printf '%s\\n' "$f" >&3 ;; esac
+    if [ -x "$f" ]; then printf 'exec %s\\n' "$f"; fi
   fi
-done
+}
+exec 3>> "$files" 4>> "$out"
+git -c core.quotePath=false ls-files -z -c --deduplicate | while IFS= read -r -d '' f; do add; done >&4
+git -c core.quotePath=false ls-files -z -o --exclude-standard > "$new"
+if [ -s "$new" ]; then id < "$new" > "$stats" || true; fi
+if awk '{ n += 1; b += $1 } END { exit !(n > ${UNTRACKED_FILES} || b > ${UNTRACKED_BYTES}) }' "$stats"; then
+  printf 'stats %s\\n' "$(git hash-object --stdin < "$stats")" >&4
+  if tr '\\0' '\\n' < "$new" | grep '/$' > /dev/null; then
+    while IFS= read -r -d '' f; do case "$f" in */) add ;; esac; done < "$new" >&4
+  fi
+else
+  while IFS= read -r -d '' f; do add; done < "$new" >&4
+fi
 git hash-object --no-filters --stdin-paths < "$files" | paste -d ' ' - "$files" >> "$out"
 LC_ALL=C sort "$out"`
 
